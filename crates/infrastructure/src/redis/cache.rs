@@ -887,7 +887,9 @@ async fn apply_existing_keys_ttl(
 /// key refreshes its expiry.
 fn append_key_expire(pipe: &mut Pipeline, key: &str, key_ttl: Option<i64>) {
     if let Some(ttl) = key_ttl {
-        pipe.add_command(redis::cmd("EXPIRE").arg(key).arg(ttl));
+        let mut cmd = redis::cmd("EXPIRE");
+        cmd.arg(key).arg(ttl);
+        pipe.add_command(cmd);
     }
 }
 
@@ -1127,7 +1129,7 @@ fn write_position(
     }
 
     let source_key = full_redis_key(trader_key, INDEX_POSITIONS_REPLAY_SOURCE);
-    pipe.hset(source_key, position_id.to_string(), snapshot.is_some());
+    pipe.hset(&source_key, position_id.to_string(), snapshot.is_some());
     append_key_expire(pipe, &source_key, key_ttl);
 
     Ok(())
