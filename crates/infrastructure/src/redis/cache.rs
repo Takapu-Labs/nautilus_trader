@@ -177,6 +177,9 @@ pub struct RedisCacheConfig {
     pub max_delay: u64,
     /// The multiplication factor for retry delay calculation.
     pub factor: u64,
+    /// The TTL (in seconds) applied to all keys written by the cache, refreshing on every write.
+    /// If `None`, keys have no expiry (previous behavior).
+    pub key_ttl_secs: Option<u64>,
 }
 
 impl Debug for RedisCacheConfig {
@@ -194,6 +197,7 @@ impl Debug for RedisCacheConfig {
             .field("exponent_base", &self.exponent_base)
             .field("max_delay", &self.max_delay)
             .field("factor", &self.factor)
+            .field("key_ttl_secs", &self.key_ttl_secs)
             .finish()
     }
 }
@@ -212,6 +216,7 @@ impl Default for RedisCacheConfig {
             exponent_base: 2,
             max_delay: 1000,
             factor: 2,
+            key_ttl_secs: None,
         }
     }
 }
@@ -780,6 +785,12 @@ async fn process_commands(
 
     let mut con = create_redis_connection(CACHE_WRITE, &database).await?;
 
+    let key_ttl = database.key_ttl_secs.filter(|&ttl| ttl > 0).map(|ttl| ttl as i64);
+    if database.key_ttl_secs.is_some() && key_ttl.is_none() {
+        log::warn!("Redis cache `key_ttl_secs` is 0, key expiry disabled");
+    }
+    apply_existing_keys_ttl(&mut con, &trader_key, key_ttl).await;
+
     // Buffering
     let mut buffer: VecDeque<DatabaseCommand> = VecDeque::new();
     let buffer_interval = Duration::from_millis(config.buffer_interval_ms.unwrap_or(0) as u64);
@@ -801,6 +812,7 @@ async fn process_commands(
                     &mut con,
                     &trader_key,
                     config.encoding,
+                    key_ttl,
                 ).await;
 
                 if result.is_break() {
@@ -813,6 +825,7 @@ async fn process_commands(
                     &mut con,
                     &trader_key,
                     config.encoding,
+                    key_ttl,
                     &mut flush_timer,
                     buffer_interval,
                 ).await;
@@ -822,11 +835,60 @@ async fn process_commands(
 
     // Drain any remaining messages
     if !buffer.is_empty() {
-        drain_buffer(&mut con, &trader_key, config.encoding, &mut buffer).await;
+        drain_buffer(&mut con, &trader_key, config.encoding, key_ttl, &mut buffer).await;
     }
 
     log_task_stopped(CACHE_PROCESS);
     Ok(())
+}
+
+/// Binds the keys of a previous run to the configured TTL so they cannot outlive
+/// a new run that writes with expiry. Non-fatal on failure: writes continue and
+/// those keys refresh their TTL on the next write.
+async fn apply_existing_keys_ttl(
+    con: &mut ConnectionManager,
+    trader_key: &str,
+    key_ttl: Option<i64>,
+) {
+    let Some(key_ttl) = key_ttl else {
+        return;
+    };
+
+    let pattern = format!("{trader_key}{REDIS_DELIMITER}*");
+    let keys = match DatabaseQueries::scan_keys(con, pattern).await {
+        Ok(keys) => keys,
+        Err(e) => {
+            log::error!("Cache TTL startup sweep failed to scan keys: {e}");
+            return;
+        }
+    };
+
+    if keys.is_empty() {
+        return;
+    }
+
+    log::info!("Applying {key_ttl}s TTL to {} existing cache keys", keys.len());
+
+    const EXPIRE_BATCH_SIZE: usize = 10_000;
+    for batch in keys.chunks(EXPIRE_BATCH_SIZE) {
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for key in batch {
+            append_key_expire(&mut pipe, key, Some(key_ttl));
+        }
+        if let Err(e) = pipe.query_async::<()>(con).await {
+            log::error!("Cache TTL startup sweep failed to expire keys: {e}");
+            return;
+        }
+    }
+}
+
+/// Appends an `EXPIRE` for `key` when a TTL is configured, so every write to a
+/// key refreshes its expiry.
+fn append_key_expire(pipe: &mut Pipeline, key: &str, key_ttl: Option<i64>) {
+    if let Some(ttl) = key_ttl {
+        pipe.add_command(redis::cmd("EXPIRE").arg(key).arg(ttl));
+    }
 }
 
 async fn handle_command(
@@ -836,6 +898,7 @@ async fn handle_command(
     con: &mut ConnectionManager,
     trader_key: &str,
     encoding: SerializationEncoding,
+    key_ttl: Option<i64>,
 ) -> ControlFlow<()> {
     let Some(cmd) = maybe_cmd else {
         log::debug!("Command channel closed");
@@ -853,7 +916,7 @@ async fn handle_command(
             reply,
         } => {
             if !buffer.is_empty() {
-                drain_buffer(con, trader_key, encoding, buffer).await;
+                drain_buffer(con, trader_key, encoding, key_ttl, buffer).await;
             }
 
             let result = match (cmd.key, cmd.payload) {
@@ -878,13 +941,13 @@ async fn handle_command(
         }
         DatabaseOperation::Close => {
             if !buffer.is_empty() {
-                drain_buffer(con, trader_key, encoding, buffer).await;
+                drain_buffer(con, trader_key, encoding, key_ttl, buffer).await;
             }
             return ControlFlow::Break(());
         }
         DatabaseOperation::Flush(reply_tx) => {
             if !buffer.is_empty() {
-                drain_buffer(con, trader_key, encoding, buffer).await;
+                drain_buffer(con, trader_key, encoding, key_ttl, buffer).await;
             }
 
             if let Err(e) = redis::cmd(REDIS_FLUSHDB).query_async::<()>(con).await {
@@ -899,7 +962,7 @@ async fn handle_command(
     buffer.push_back(cmd);
 
     if buffer_interval.is_zero() {
-        drain_buffer(con, trader_key, encoding, buffer).await;
+        drain_buffer(con, trader_key, encoding, key_ttl, buffer).await;
     }
 
     ControlFlow::Continue(())
@@ -910,11 +973,12 @@ async fn flush_buffer(
     con: &mut ConnectionManager,
     trader_key: &str,
     encoding: SerializationEncoding,
+    key_ttl: Option<i64>,
     flush_timer: &mut Pin<&mut tokio::time::Sleep>,
     buffer_interval: Duration,
 ) {
     if !buffer.is_empty() {
-        drain_buffer(con, trader_key, encoding, buffer).await;
+        drain_buffer(con, trader_key, encoding, key_ttl, buffer).await;
     }
     flush_timer
         .as_mut()
@@ -925,6 +989,7 @@ async fn drain_buffer(
     conn: &mut ConnectionManager,
     trader_key: &str,
     encoding: SerializationEncoding,
+    key_ttl: Option<i64>,
     buffer: &mut VecDeque<DatabaseCommand>,
 ) {
     let mut pipe = redis::pipe();
@@ -949,8 +1014,16 @@ async fn drain_buffer(
         let result = match msg.op_type {
             DatabaseOperation::UpdateOrder | DatabaseOperation::DeletePositionIndex => {
                 flush_pending_pipeline(conn, &mut pipe, &mut has_pending_ops).await;
-                execute_state_command(conn, trader_key, encoding, &key, msg.op_type, msg.payload)
-                    .await
+                execute_state_command(
+                    conn,
+                    trader_key,
+                    encoding,
+                    &key,
+                    msg.op_type,
+                    msg.payload,
+                    key_ttl,
+                )
+                .await
             }
             #[cfg(feature = "defi")]
             DatabaseOperation::Defi { .. } => unreachable!("DeFi writes execute before buffering"),
@@ -964,6 +1037,7 @@ async fn drain_buffer(
                     &key,
                     &operation,
                     msg.payload,
+                    key_ttl,
                 ) {
                     Ok(()) => {
                         has_pending_ops = true;
@@ -989,6 +1063,7 @@ fn append_pipeline_command(
     key: &str,
     operation: &DatabaseOperation,
     payload: Option<Vec<Bytes>>,
+    key_ttl: Option<i64>,
 ) -> anyhow::Result<()> {
     if matches!(operation, DatabaseOperation::Delete) {
         return delete(pipe, trader_key, collection, key, payload);
@@ -998,16 +1073,16 @@ fn append_pipeline_command(
     log::debug!("Processing {operation:?} for collection: {collection}, key: {key}");
 
     match operation {
-        DatabaseOperation::Insert => insert(pipe, collection, key, &payload),
-        DatabaseOperation::Update => update(pipe, collection, key, &payload),
+        DatabaseOperation::Insert => insert(pipe, collection, key, &payload, key_ttl),
+        DatabaseOperation::Update => update(pipe, collection, key, &payload, key_ttl),
         DatabaseOperation::UpdateOrderActivation => {
             check_slice_not_empty(&payload, stringify!(payload))?;
             let activations = full_redis_key(trader_key, ORDER_ACTIVATIONS);
-            insert_hset(pipe, &activations, key.as_bytes(), payload[0].as_ref());
+            insert_hset(pipe, &activations, key.as_bytes(), payload[0].as_ref(), key_ttl);
             Ok(())
         }
         DatabaseOperation::ReplaceList => {
-            replace_list_operation(pipe, trader_key, collection, key, &payload)
+            replace_list_operation(pipe, trader_key, collection, key, &payload, key_ttl)
         }
         DatabaseOperation::WritePosition {
             position_id,
@@ -1019,6 +1094,7 @@ fn append_pipeline_command(
             *position_id,
             *replace_fills,
             &payload,
+            key_ttl,
         ),
         _ => unreachable!("only pipeline operations are appended"),
     }
@@ -1031,6 +1107,7 @@ fn write_position(
     position_id: PositionId,
     replace_fills: bool,
     payload: &[Bytes],
+    key_ttl: Option<i64>,
 ) -> anyhow::Result<()> {
     let (fill, snapshot) = match (replace_fills, payload) {
         (true, [fill]) => (Some(fill), None),
@@ -1040,17 +1117,18 @@ fn write_position(
     };
 
     if let Some(fill) = fill {
-        replace_list(pipe, key, fill);
+        replace_list(pipe, key, fill, key_ttl);
     }
 
     if let Some(snapshot) = snapshot {
         let snapshot_key =
             format!("{trader_key}{REDIS_DELIMITER}{POSITION_SNAPSHOTS_PREFIX}{position_id}");
-        insert_list(pipe, &snapshot_key, snapshot);
+        insert_list(pipe, &snapshot_key, snapshot, key_ttl);
     }
 
     let source_key = full_redis_key(trader_key, INDEX_POSITIONS_REPLAY_SOURCE);
     pipe.hset(source_key, position_id.to_string(), snapshot.is_some());
+    append_key_expire(pipe, &source_key, key_ttl);
 
     Ok(())
 }
@@ -1062,13 +1140,14 @@ async fn execute_state_command(
     key: &str,
     operation: DatabaseOperation,
     payload: Option<Vec<Bytes>>,
+    key_ttl: Option<i64>,
 ) -> anyhow::Result<()> {
     let payload = payload.ok_or_else(|| anyhow::anyhow!("Null `payload` for {operation:?}"))?;
 
     match operation {
         DatabaseOperation::UpdateOrder => {
             log::debug!("Processing UPDATE_ORDER for key: {key}");
-            update_order_event_log(conn, trader_key, encoding, key, &payload).await
+            update_order_event_log(conn, trader_key, encoding, key, &payload, key_ttl).await
         }
         DatabaseOperation::DeletePositionIndex => {
             let position_id = payload
@@ -1125,6 +1204,7 @@ async fn update_order_event_log(
     encoding: SerializationEncoding,
     key: &str,
     value: &[Bytes],
+    key_ttl: Option<i64>,
 ) -> anyhow::Result<()> {
     check_slice_not_empty(value, stringify!(value))?;
 
@@ -1136,7 +1216,7 @@ async fn update_order_event_log(
 
     let mut append_pipe = redis::pipe();
     append_pipe.atomic();
-    update_list(&mut append_pipe, key, value[0].as_ref());
+    update_list(&mut append_pipe, key, value[0].as_ref(), key_ttl);
     append_pipe.query_async::<()>(conn).await?;
 
     let mut payloads = result;
@@ -1148,31 +1228,42 @@ async fn update_order_event_log(
 
     let mut pipe = redis::pipe();
     pipe.atomic();
-    update_order_indexes(&mut pipe, trader_key, &order);
+    update_order_indexes(&mut pipe, trader_key, &order, key_ttl);
     pipe.query_async::<()>(conn).await?;
 
     Ok(())
 }
 
-fn insert(pipe: &mut Pipeline, collection: &str, key: &str, value: &[Bytes]) -> anyhow::Result<()> {
+fn insert(
+    pipe: &mut Pipeline,
+    collection: &str,
+    key: &str,
+    value: &[Bytes],
+    key_ttl: Option<i64>,
+) -> anyhow::Result<()> {
     check_slice_not_empty(value, stringify!(value))?;
 
     match collection {
-        INDEX => insert_index(pipe, key, value),
+        INDEX => insert_index(pipe, key, value, key_ttl),
         GENERAL | CURRENCIES | INSTRUMENTS | INSTRUMENT_CLOSES | SYNTHETICS | ACTORS
         | STRATEGIES | HEALTH | CUSTOM => {
-            insert_string(pipe, key, value[0].as_ref());
+            insert_string(pipe, key, value[0].as_ref(), key_ttl);
             Ok(())
         }
         ACCOUNTS | ORDERS | POSITIONS | SNAPSHOTS => {
-            insert_list(pipe, key, value[0].as_ref());
+            insert_list(pipe, key, value[0].as_ref(), key_ttl);
             Ok(())
         }
         _ => anyhow::bail!("Unsupported operation: `insert` for collection '{collection}'"),
     }
 }
 
-fn insert_index(pipe: &mut Pipeline, key: &str, value: &[Bytes]) -> anyhow::Result<()> {
+fn insert_index(
+    pipe: &mut Pipeline,
+    key: &str,
+    value: &[Bytes],
+    key_ttl: Option<i64>,
+) -> anyhow::Result<()> {
     let index_key = get_index_key(key)?;
     match index_key {
         INDEX_ORDER_IDS
@@ -1184,11 +1275,11 @@ fn insert_index(pipe: &mut Pipeline, key: &str, value: &[Bytes]) -> anyhow::Resu
         | INDEX_POSITIONS
         | INDEX_POSITIONS_OPEN
         | INDEX_POSITIONS_CLOSED => {
-            insert_set(pipe, key, value[0].as_ref());
+            insert_set(pipe, key, value[0].as_ref(), key_ttl);
             Ok(())
         }
         INDEX_ORDER_POSITION => {
-            insert_hset(pipe, key, value[0].as_ref(), value[1].as_ref());
+            insert_hset(pipe, key, value[0].as_ref(), value[1].as_ref(), key_ttl);
             Ok(())
         }
         INDEX_ORDER_CLIENT => {
@@ -1205,31 +1296,37 @@ fn insert_index(pipe: &mut Pipeline, key: &str, value: &[Bytes]) -> anyhow::Resu
                 .map(|entry| (entry[0].as_ref(), entry[1].as_ref()))
                 .collect::<Vec<(&[u8], &[u8])>>();
             pipe.hset_multiple(key, &entries);
+            append_key_expire(pipe, key, key_ttl);
             Ok(())
         }
         _ => anyhow::bail!("Index unknown '{index_key}' on insert"),
     }
 }
 
-fn insert_string(pipe: &mut Pipeline, key: &str, value: &[u8]) {
+fn insert_string(pipe: &mut Pipeline, key: &str, value: &[u8], key_ttl: Option<i64>) {
     pipe.set(key, value);
+    append_key_expire(pipe, key, key_ttl);
 }
 
-fn insert_set(pipe: &mut Pipeline, key: &str, value: &[u8]) {
+fn insert_set(pipe: &mut Pipeline, key: &str, value: &[u8], key_ttl: Option<i64>) {
     pipe.sadd(key, value);
+    append_key_expire(pipe, key, key_ttl);
 }
 
-fn insert_hset(pipe: &mut Pipeline, key: &str, name: &[u8], value: &[u8]) {
+fn insert_hset(pipe: &mut Pipeline, key: &str, name: &[u8], value: &[u8], key_ttl: Option<i64>) {
     pipe.hset(key, name, value);
+    append_key_expire(pipe, key, key_ttl);
 }
 
-fn insert_list(pipe: &mut Pipeline, key: &str, value: &[u8]) {
+fn insert_list(pipe: &mut Pipeline, key: &str, value: &[u8], key_ttl: Option<i64>) {
     pipe.rpush(key, value);
+    append_key_expire(pipe, key, key_ttl);
 }
 
-fn replace_list(pipe: &mut Pipeline, key: &str, value: &[u8]) {
+fn replace_list(pipe: &mut Pipeline, key: &str, value: &[u8], key_ttl: Option<i64>) {
     pipe.del(key);
     pipe.rpush(key, value);
+    append_key_expire(pipe, key, key_ttl);
 }
 
 fn replace_list_operation(
@@ -1238,12 +1335,13 @@ fn replace_list_operation(
     collection: &str,
     key: &str,
     value: &[Bytes],
+    key_ttl: Option<i64>,
 ) -> anyhow::Result<()> {
     check_slice_not_empty(value, stringify!(value))?;
 
     match collection {
         ACCOUNTS | ORDERS | POSITIONS => {
-            replace_list(pipe, key, value[0].as_ref());
+            replace_list(pipe, key, value[0].as_ref(), key_ttl);
             if collection == ORDERS {
                 delete_order_activation(pipe, trader_key, key);
             }
@@ -1254,20 +1352,27 @@ fn replace_list_operation(
     }
 }
 
-fn update(pipe: &mut Pipeline, collection: &str, key: &str, value: &[Bytes]) -> anyhow::Result<()> {
+fn update(
+    pipe: &mut Pipeline,
+    collection: &str,
+    key: &str,
+    value: &[Bytes],
+    key_ttl: Option<i64>,
+) -> anyhow::Result<()> {
     check_slice_not_empty(value, stringify!(value))?;
 
     match collection {
         ACCOUNTS | ORDERS | POSITIONS => {
-            update_list(pipe, key, value[0].as_ref());
+            update_list(pipe, key, value[0].as_ref(), key_ttl);
             Ok(())
         }
         _ => anyhow::bail!("Unsupported operation: `update` for collection '{collection}'"),
     }
 }
 
-fn update_list(pipe: &mut Pipeline, key: &str, value: &[u8]) {
+fn update_list(pipe: &mut Pipeline, key: &str, value: &[u8], key_ttl: Option<i64>) {
     pipe.rpush_exists(key, value);
+    append_key_expire(pipe, key, key_ttl);
 }
 
 fn delete(
@@ -1348,7 +1453,12 @@ fn delete_order_activation(pipe: &mut Pipeline, trader_key: &str, order_key: &st
     remove_from_hash(pipe, &activations, order_key.as_bytes());
 }
 
-fn update_order_indexes(pipe: &mut Pipeline, trader_key: &str, order: &OrderAny) {
+fn update_order_indexes(
+    pipe: &mut Pipeline,
+    trader_key: &str,
+    order: &OrderAny,
+    key_ttl: Option<i64>,
+) {
     let client_order_id = order.client_order_id();
     let order_id_bytes = client_order_id.to_string();
 
@@ -1356,6 +1466,7 @@ fn update_order_indexes(pipe: &mut Pipeline, trader_key: &str, order: &OrderAny)
         pipe,
         &full_redis_key(trader_key, INDEX_ORDERS),
         order_id_bytes.as_bytes(),
+        key_ttl,
     );
 
     if order.venue_order_id().is_some() {
@@ -1363,6 +1474,7 @@ fn update_order_indexes(pipe: &mut Pipeline, trader_key: &str, order: &OrderAny)
             pipe,
             &full_redis_key(trader_key, INDEX_ORDER_IDS),
             order_id_bytes.as_bytes(),
+            key_ttl,
         );
     }
 
@@ -1371,6 +1483,7 @@ fn update_order_indexes(pipe: &mut Pipeline, trader_key: &str, order: &OrderAny)
             pipe,
             &full_redis_key(trader_key, INDEX_ORDERS_INFLIGHT),
             order_id_bytes.as_bytes(),
+            key_ttl,
         );
     } else {
         remove_from_set(
@@ -1390,6 +1503,7 @@ fn update_order_indexes(pipe: &mut Pipeline, trader_key: &str, order: &OrderAny)
             pipe,
             &full_redis_key(trader_key, INDEX_ORDERS_OPEN),
             order_id_bytes.as_bytes(),
+            key_ttl,
         );
     } else if order.is_closed() {
         remove_from_set(
@@ -1401,6 +1515,7 @@ fn update_order_indexes(pipe: &mut Pipeline, trader_key: &str, order: &OrderAny)
             pipe,
             &full_redis_key(trader_key, INDEX_ORDERS_CLOSED),
             order_id_bytes.as_bytes(),
+            key_ttl,
         );
     }
 
@@ -1409,6 +1524,7 @@ fn update_order_indexes(pipe: &mut Pipeline, trader_key: &str, order: &OrderAny)
             pipe,
             &full_redis_key(trader_key, INDEX_ORDERS_EMULATED),
             order_id_bytes.as_bytes(),
+            key_ttl,
         );
     } else {
         remove_from_set(
@@ -2366,5 +2482,50 @@ mod tests {
     fn test_get_collection_key_invalid() {
         let key = "no_delimiter";
         assert!(get_collection_key(key).is_err());
+    }
+
+    #[rstest]
+    fn test_redis_cache_config_default_key_ttl_secs_none() {
+        assert_eq!(RedisCacheConfig::default().key_ttl_secs, None);
+    }
+
+    #[rstest]
+    fn test_append_key_expire_with_ttl() {
+        let mut pipe = redis::pipe();
+        pipe.set("key", "value");
+        append_key_expire(&mut pipe, "key", Some(43_200));
+        assert_eq!(pipe.len(), 2);
+
+        let packed = String::from_utf8_lossy(&pipe.get_packed_pipeline());
+        assert!(packed.contains("EXPIRE"));
+        assert!(packed.contains("43200"));
+    }
+
+    #[rstest]
+    fn test_append_key_expire_without_ttl() {
+        let mut pipe = redis::pipe();
+        pipe.set("key", "value");
+        append_key_expire(&mut pipe, "key", None);
+        assert_eq!(pipe.len(), 1);
+        assert!(!String::from_utf8_lossy(&pipe.get_packed_pipeline()).contains("EXPIRE"));
+    }
+
+    #[rstest]
+    fn test_write_helpers_refresh_ttl_when_configured() {
+        let mut pipe = redis::pipe();
+        insert_string(&mut pipe, "general:key", b"value", Some(60));
+        insert_list(&mut pipe, "orders:key", b"value", Some(60));
+        replace_list(&mut pipe, "positions:key", b"value", Some(60));
+        update_list(&mut pipe, "accounts:key", b"value", Some(60));
+        // 4 writes (replace_list also deletes) + 4 EXPIREs
+        assert_eq!(pipe.len(), 9);
+    }
+
+    #[rstest]
+    fn test_write_helpers_skip_expire_without_ttl() {
+        let mut pipe = redis::pipe();
+        insert_string(&mut pipe, "general:key", b"value", None);
+        insert_list(&mut pipe, "orders:key", b"value", None);
+        assert_eq!(pipe.len(), 2);
     }
 }

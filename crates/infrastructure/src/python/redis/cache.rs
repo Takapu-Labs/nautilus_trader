@@ -30,7 +30,7 @@ impl RedisCacheConfig {
     /// Redis 6.2 or higher is required for correct operation.
     #[new]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (host=None, port=None, username=None, password=None, ssl=None, connection_timeout=None, response_timeout=None, number_of_retries=None, exponent_base=None, max_delay=None, factor=None))]
+    #[pyo3(signature = (host=None, port=None, username=None, password=None, ssl=None, connection_timeout=None, response_timeout=None, number_of_retries=None, exponent_base=None, max_delay=None, factor=None, key_ttl_secs=None))]
     fn py_new(
         host: Option<String>,
         port: Option<u16>,
@@ -43,6 +43,7 @@ impl RedisCacheConfig {
         exponent_base: Option<u64>,
         max_delay: Option<u64>,
         factor: Option<u64>,
+        key_ttl_secs: Option<u64>,
     ) -> Self {
         let default = Self::default();
         Self {
@@ -57,6 +58,7 @@ impl RedisCacheConfig {
             exponent_base: exponent_base.unwrap_or(default.exponent_base),
             max_delay: max_delay.unwrap_or(default.max_delay),
             factor: factor.unwrap_or(default.factor),
+            key_ttl_secs,
         }
     }
 
@@ -113,6 +115,11 @@ impl RedisCacheConfig {
     #[getter]
     const fn factor(&self) -> u64 {
         self.factor
+    }
+
+    #[getter]
+    const fn key_ttl_secs(&self) -> Option<u64> {
+        self.key_ttl_secs
     }
 }
 
